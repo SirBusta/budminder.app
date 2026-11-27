@@ -1,0 +1,58 @@
+# Keeps the README's release and download badges on budminder.app current.
+# GitHub's image proxy gives up on slow images, and shields.io takes several
+# seconds to count downloads, so the badges in the BudMinder README broke. This
+# job fetches them from shields.io (it can wait as long as it needs), saves them
+# under badges/ only when they changed, and republishes the site.
+name: Badges
+
+on:
+  schedule:
+    - cron: "*/15 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+
+concurrency:
+  group: badges
+  cancel-in-progress: false
+
+jobs:
+  badges:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch the badges from shields.io
+        run: |
+          set -eu
+          fetch() { # name, shields.io path, title pattern a good badge has
+            for try in 1 2 3 4 5; do
+              if curl -fsS -m 60 -o "/tmp/$1.svg" "https://img.shields.io/$2" &&
+                 grep -Eq "<title>$3</title>" "/tmp/$1.svg"; then
+                cp "/tmp/$1.svg" "badges/$1.svg"
+                echo "$1: $(grep -Eo '<title>[^<]*</title>' "badges/$1.svg")"
+                return 0
+              fi
+              echo "$1: try $try failed, waiting"; sleep $((try * 10))
+            done
+            echo "::warning::$1 badge not updated (shields.io didn't answer with a count)"
+          }
+          mkdir -p badges
+          fetch release "github/v/release/SirBusta/budminder?color=16a34a&label=release" 'release: v[0-9][0-9.]*'
+          fetch downloads "github/downloads/SirBusta/budminder/total?color=16a34a" 'downloads: [0-9][0-9.,]*k?'
+
+      - name: Save and republish when something changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          if git diff --quiet -- badges; then echo "No change"; exit 0; fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add badges
+          git commit -m "Badges: $(grep -Eho '<title>[^<]*</title>' badges/*.svg | sed -E 's#</?title>##g' | paste -sd ', ')"
+          git push
+          gh api -X POST "repos/${{ github.repository }}/pages/builds" >/dev/null || echo "::warning::Pages rebuild request failed"
